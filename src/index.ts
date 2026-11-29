@@ -27,15 +27,42 @@ export class MyMCP extends McpAgent {
     }
   }
 
+  // Harry's comments on one activity (intervals.icu keeps them in a per-activity chat).
+  // Never throws: a failure comes back as a single { error } entry so the caller carries on.
+  private async activityNotes(activityId: string) {
+    try {
+      const data: any = await this.icu(`/activity/${encodeURIComponent(activityId)}/messages`);
+      const list: any[] = Array.isArray(data) ? data : data?.messages ?? [];
+      return list.map((m) => {
+        const text = m.content ?? m.message ?? m.text;
+        if (text === undefined) return slimScalars(m); // unknown shape: keep the scalar fields
+        return { created: m.created ?? null, from: m.name ?? m.athlete_id ?? null, text };
+      });
+    } catch (e) {
+      return [{ error: String(e) }];
+    }
+  }
+
   async init() {
     const athlete = this.env.INTERVALS_ATHLETE_ID;
 
     this.server.tool(
       "getRecentActivities",
-      { days: z.number().optional().describe("Days back, default 14") },
-      async ({ days = 14 }) => {
+      "Completed activities for the last N days. Activities with comments (icu_chat_id set) get a " +
+        "`notes` array with Harry's intervals.icu comments attached.",
+      {
+        days: z.number().optional().describe("Days back, default 14"),
+        notes: z.boolean().optional().describe("Attach activity comments as `notes` (default true)"),
+      },
+      async ({ days = 14, notes = true }) => {
         const oldest = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
-        const data = await this.icu(`/athlete/${athlete}/activities?oldest=${oldest}`);
+        const data: any = await this.icu(`/athlete/${athlete}/activities?oldest=${oldest}`);
+        if (notes && Array.isArray(data)) {
+          // one at a time, to stay well inside intervals.icu's rate limit
+          for (const a of data) {
+            if (a?.icu_chat_id) a.notes = await this.activityNotes(a.id);
+          }
+        }
         return { content: [{ type: "text", text: JSON.stringify(data) }] };
       },
     );
@@ -118,18 +145,23 @@ export class MyMCP extends McpAgent {
       async ({ activityId }) => {
         const data: any = await this.icu(`/activity/${encodeURIComponent(activityId)}/intervals`);
         // keep only non-null scalar fields so the result stays small
-        const slim = (o: any) =>
-          Object.fromEntries(
-            Object.entries(o ?? {}).filter(
-              ([, v]) => v !== null && ["number", "string", "boolean"].includes(typeof v),
-            ),
-          );
         const out = {
           id: data.id ?? activityId,
-          intervals: (data.icu_intervals ?? []).map(slim),
-          groups: (data.icu_groups ?? []).map(slim),
+          intervals: (data.icu_intervals ?? []).map(slimScalars),
+          groups: (data.icu_groups ?? []).map(slimScalars),
         };
         return { content: [{ type: "text", text: JSON.stringify(out) }] };
+      },
+    );
+
+    this.server.tool(
+      "getActivityMessages",
+      "Harry's comments/notes on one activity (the intervals.icu comments box). Pass an activity id " +
+        "from getRecentActivities, e.g. 'i197095279'. Only activities with icu_chat_id set have any.",
+      { activityId: z.string().describe("intervals.icu activity id, e.g. i197095279") },
+      async ({ activityId }) => {
+        const notes = await this.activityNotes(activityId);
+        return { content: [{ type: "text", text: JSON.stringify({ id: activityId, notes }) }] };
       },
     );
 
@@ -218,6 +250,15 @@ export class MyMCP extends McpAgent {
       },
     );
   }
+}
+
+// Keep only non-null scalar fields (numbers, strings, booleans) so results stay small.
+function slimScalars(o: any) {
+  return Object.fromEntries(
+    Object.entries(o ?? {}).filter(
+      ([, v]) => v !== null && ["number", "string", "boolean"].includes(typeof v),
+    ),
+  );
 }
 
 function loginPage(state: string, error: string) {
