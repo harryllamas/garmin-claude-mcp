@@ -6,7 +6,7 @@ import OAuthProvider from "@cloudflare/workers-oauth-provider";
 const BASE = "https://intervals.icu/api/v1";
 
 export class MyMCP extends McpAgent {
-  server = new McpServer({ name: "Intervals.icu", version: "1.2.1" });
+  server = new McpServer({ name: "Intervals.icu", version: "1.2.2" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -514,9 +514,9 @@ function gearKm(g: any) {
   return num1(g?.distance ?? g?.distance_m ?? null, 1000);
 }
 
-// intervals.icu gear `time` is in minutes.
+// intervals.icu gear `time` is in seconds.
 function gearHours(g: any) {
-  return num1(g?.time ?? null, 60);
+  return num1(g?.time ?? null, 3600);
 }
 
 // activity_filters → short text, e.g. [{field_id:"type",value:["Run"]},{field_id:"race",value:["race"],not:true}]
@@ -533,12 +533,26 @@ function gearUsedFor(filters: unknown) {
   return parts.length ? parts.join(", ") : null;
 }
 
+// A reminder limit of 0 means "not used": its limit/used pair is left out.
 function compactGearReminder(r: any) {
-  return {
-    name: r?.name ?? r?.description ?? null,
-    progress: r?.percent_used ?? r?.progress ?? r?.percent ?? null,
-    due: r?.due ?? r?.due_date ?? r?.next_due ?? null,
+  const out: Record<string, unknown> = {
+    name: r?.name ?? null,
+    percentUsed: r?.percent_used ?? null,
   };
+  if (Number(r?.distance) > 0) {
+    out.limitKm = num1(r.distance, 1000);
+    out.usedKm = num1(r?.distance_used ?? null, 1000);
+  }
+  if (Number(r?.days) > 0) {
+    out.limitDays = r.days;
+    out.usedDays = r?.days_used ?? null;
+  }
+  out.lastReset = r?.last_reset ?? null;
+  return out;
+}
+
+function gearReminders(g: any) {
+  return (Array.isArray(g?.reminders) ? g.reminders : []).map(compactGearReminder);
 }
 
 function compactGear(g: any, byId: Map<string, any>) {
@@ -562,8 +576,9 @@ function compactGear(g: any, byId: Map<string, any>) {
       km: gearKm(c),
       hours: gearHours(c),
       retired: c?.retired ?? null,
+      reminders: gearReminders(c),
     })),
-    reminders: (Array.isArray(g?.reminders) ? g.reminders : []).map(compactGearReminder),
+    reminders: gearReminders(g),
   };
 }
 
