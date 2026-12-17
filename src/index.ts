@@ -6,7 +6,7 @@ import OAuthProvider from "@cloudflare/workers-oauth-provider";
 const BASE = "https://intervals.icu/api/v1";
 
 export class MyMCP extends McpAgent {
-  server = new McpServer({ name: "Intervals.icu", version: "1.1.0" });
+  server = new McpServer({ name: "Intervals.icu", version: "1.1.1" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -154,8 +154,14 @@ export class MyMCP extends McpAgent {
           weight: a.icu_weight ?? a.weight ?? null,
           restingHR: a.icu_resting_hr ?? null,
           sportSettings: (a.sportSettings ?? []).map((s: any) => ({
-            ...slimScalars(s),
             types: s.types ?? null,
+            ftp: s.ftp ?? null,
+            lthr: s.lthr ?? null,
+            max_hr: s.max_hr ?? null,
+            threshold_pace: s.threshold_pace ?? null,
+            pace_units: s.pace_units ?? null,
+            sweet_spot_min: s.sweet_spot_min ?? null,
+            sweet_spot_max: s.sweet_spot_max ?? null,
             power_zones: s.power_zones ?? null,
             power_zone_names: s.power_zone_names ?? null,
             hr_zones: s.hr_zones ?? null,
@@ -396,9 +402,20 @@ export class MyMCP extends McpAgent {
       const wwell = well.filter((x) => inWeek(x.id)).sort((a, b) => String(a.id).localeCompare(String(b.id)));
       const status = we < todayStr ? "past" : ws > todayStr ? "future" : "current";
 
+      // intervals.icu doesn't always pair an activity with its planned event (e.g. done at a
+      // different time of day), so also accept an unpaired same-day, same-sport match.
+      const day = (d: any) => String(d ?? "").slice(0, 10);
+      const matchedEvent = (e: any) =>
+        !!e.paired_activity_id ||
+        wa.some((a) => !a.paired_event_id && day(a.start_date_local) === day(e.start_date_local) && sportOf(a.type) === sportOf(e.type));
+      const matchedActivity = (a: any) =>
+        !!a.paired_event_id ||
+        wp.some((e) => !e.paired_activity_id && day(e.start_date_local) === day(a.start_date_local) && sportOf(e.type) === sportOf(a.type));
       const key = wp.filter((e) => /\bKEY\b/.test(e.name ?? ""));
-      const keyDone = key.filter((e) => e.paired_activity_id);
-      const lastWell = [...wwell].reverse().find((x) => typeof x.ctl === "number");
+      const keyDone = key.filter(matchedEvent);
+      // actual CTL/ATL = latest wellness day up to today; later days are intervals.icu projections
+      const lastWell = [...wwell].reverse().find((x) => typeof x.ctl === "number" && String(x.id) <= todayStr);
+      const lastProj = [...wwell].reverse().find((x) => typeof x.ctl === "number");
       const lastPlanned = [...wp].reverse().find((e) => typeof e.icu_ctl === "number");
       const avg = (k: string, scale = 1) => {
         const v = wwell.map((x) => x[k]).filter((n) => typeof n === "number");
@@ -417,17 +434,19 @@ export class MyMCP extends McpAgent {
           done: keyDone.length,
           // only sessions whose day has passed count as missed
           missed: key
-            .filter((e) => !e.paired_activity_id && String(e.start_date_local ?? "").slice(0, 10) < todayStr)
+            .filter((e) => !matchedEvent(e) && day(e.start_date_local) < todayStr)
             .map((e) => e.name),
         },
         ctl: lastWell ? round(lastWell.ctl, 1) : null,
         atl: lastWell && typeof lastWell.atl === "number" ? round(lastWell.atl, 1) : null,
-        projectedCtl: status !== "past" && lastPlanned ? round(lastPlanned.icu_ctl, 1) : null,
+        // end-of-week projection: intervals.icu's projected wellness CTL, else the last planned event's
+        projectedCtl:
+          status === "past" ? null : lastProj ? round(lastProj.ctl, 1) : lastPlanned ? round(lastPlanned.icu_ctl, 1) : null,
         restingHR: avg("restingHR"),
         hrv: avg("hrv"),
         sleepHours: avg("sleepSecs", 1 / 3600),
         weight: avg("weight"),
-        ...(sessions ? { sessions: wa.map(sessionRow) } : {}),
+        ...(sessions ? { sessions: wa.map((a) => ({ ...sessionRow(a), planned: matchedActivity(a) })) } : {}),
       });
     }
     return { window: `${oldest} to ${newest}`, today: todayStr, weeks };
