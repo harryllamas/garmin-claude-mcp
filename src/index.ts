@@ -6,7 +6,7 @@ import OAuthProvider from "@cloudflare/workers-oauth-provider";
 const BASE = "https://intervals.icu/api/v1";
 
 export class MyMCP extends McpAgent {
-  server = new McpServer({ name: "Intervals.icu", version: "1.2.0" });
+  server = new McpServer({ name: "Intervals.icu", version: "1.2.1" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -514,8 +514,23 @@ function gearKm(g: any) {
   return num1(g?.distance ?? g?.distance_m ?? null, 1000);
 }
 
+// intervals.icu gear `time` is in minutes.
 function gearHours(g: any) {
-  return num1(g?.time ?? g?.moving_time ?? g?.elapsed_time ?? null, 3600);
+  return num1(g?.time ?? null, 60);
+}
+
+// activity_filters → short text, e.g. [{field_id:"type",value:["Run"]},{field_id:"race",value:["race"],not:true}]
+// → "Run, not race".
+function gearUsedFor(filters: unknown) {
+  if (!Array.isArray(filters) || !filters.length) return null;
+  const parts = filters
+    .map((f: any) => {
+      const v = Array.isArray(f?.value) ? f.value.join("/") : f?.value ?? f?.field_id ?? "";
+      const s = String(v).trim();
+      return s ? (f?.not ? `not ${s}` : s) : "";
+    })
+    .filter(Boolean);
+  return parts.length ? parts.join(", ") : null;
 }
 
 function compactGearReminder(r: any) {
@@ -539,6 +554,8 @@ function compactGear(g: any, byId: Map<string, any>) {
     hours: gearHours(g),
     activities: g?.activities ?? g?.activity_count ?? null,
     retired: g?.retired ?? null,
+    purchased: g?.purchased ?? null,
+    usedFor: gearUsedFor(g?.activity_filters),
     components: comps.map((c: any) => ({
       name: c?.name ?? null,
       type: c?.type ?? null,
