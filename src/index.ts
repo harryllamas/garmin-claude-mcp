@@ -630,3 +630,163 @@ async function weatherForecast(days: number) {
     })),
   };
 }
+
+// getClubRides — Cowley Road Condors upcoming rides (public list).
+// Paste into src/index.ts next to getPoolTimetable, and register the tool the same way the
+// other tools are registered (the `server.tool(...)` call at the bottom assumes the MCP SDK
+// style with zod; adapt it to match getPoolTimetable if your file differs).
+//
+// How it works: the ride app is Next.js (App Router), with no JSON API or feed. The
+// /rides/upcoming page is server-rendered and public, so we fetch the HTML, take <main>,
+// turn it into a flat list of text tokens (links kept as "@@HREF <url>" tokens), and
+// walk it: date header (18 / Dec / Friday) -> each ride starts at an HH:MM token.
+// Parser tested 17 Dec 2026 against the live page (5 rides parsed correctly).
+// /rides/future needs a sign-in, so only "upcoming" (~the next few days) is available.
+
+const CONDORS_URL = "https://ride.cowleyroadcondors.cc/rides/upcoming";
+const CONDORS_BASE = "https://ride.cowleyroadcondors.cc";
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+const RIDE_LABELS = ["speed on flat", "distance", "riders", "start", "elevation"];
+
+type ClubRide = {
+  date: string;            // YYYY-MM-DD (year inferred)
+  weekday?: string;
+  time: string;            // HH:MM
+  type?: string;           // "Road ride" | "Off road"
+  title?: string;
+  speedOnFlat?: string;    // free text as posted, e.g. "28 kph", "35-37 kph", "Some kph"
+  speedKph?: number | null; // parsed; midpoint for a range
+  distanceKm?: number | null;
+  elevationM?: number | null;
+  riders?: number | null;
+  start?: string;
+  routeUrl?: string;       // Komoot / Strava / RideWithGPS
+  detailsUrl?: string;
+};
+
+function decodeEntities(s: string): string {
+  return s
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#x27;|&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ");
+}
+
+function tokeniseRidesHtml(html: string): string[] {
+  const a = html.indexOf("<main");
+  const b = html.indexOf("</main>");
+  let m = a >= 0 && b > a ? html.slice(a, b) : html;
+  m = m
+    .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<style[\s\S]*?<\/style>/gi, "")
+    .replace(/<svg[\s\S]*?<\/svg>/gi, "");
+  m = m.replace(/<a\b[^>]*?href="([^"]*)"[^>]*>/gi, (_x, h) => `\n@@HREF ${decodeEntities(h)}\n`);
+  m = m.replace(/<!--[\s\S]*?-->/g, "\n").replace(/<[^>]+>/g, "\n");
+  return m
+    .split("\n")
+    .map((t) => decodeEntities(t).trim())
+    .filter(Boolean);
+}
+
+const isDateHeader = (t: string[], i: number) =>
+  /^\d{1,2}$/.test(t[i]) && MONTHS.includes((t[i + 1] || "").toLowerCase());
+
+function parseRideBlock(date: string, weekday: string | undefined, time: string, block: string[]): ClubRide {
+  const r: ClubRide = { date, weekday, time };
+  const hrefs = block.filter((x) => x.startsWith("@@HREF ")).map((x) => x.slice(7));
+  const details = hrefs.find((h) => h.startsWith("/rides/"));
+  r.detailsUrl = details ? CONDORS_BASE + details : undefined;
+  for (let k = 0; k < block.length - 1; k++) {
+    if (block[k].startsWith("@@HREF ") && block[k + 1] === "Route") r.routeUrl = block[k].slice(7);
+  }
+  const text = block.filter((x) => !x.startsWith("@@HREF "));
+  r.type = text[0];
+  r.title = text[1];
+  const field = (label: string): string | undefined => {
+    const idx = text.findIndex((x) => x.toLowerCase() === label);
+    if (idx < 0) return undefined;
+    const vals: string[] = [];
+    for (let k = idx + 1; k < text.length; k++) {
+      const lo = text[k].toLowerCase();
+      if (RIDE_LABELS.includes(lo) || lo === "details" || lo === "route") break;
+      vals.push(text[k]);
+    }
+    return vals.join(" ").trim();
+  };
+  const num = (s?: string) => {
+    const m = s?.match(/\d+(\.\d+)?/);
+    return m ? parseFloat(m[0]) : null;
+  };
+  r.speedOnFlat = field("speed on flat");
+  const sp = r.speedOnFlat?.match(/(\d+(?:\.\d+)?)(?:\s*-\s*(\d+(?:\.\d+)?))?/);
+  r.speedKph = sp ? (sp[2] ? (parseFloat(sp[1]) + parseFloat(sp[2])) / 2 : parseFloat(sp[1])) : null;
+  r.distanceKm = num(field("distance"));
+  r.elevationM = num(field("elevation"));
+  r.riders = num(field("riders"));
+  r.start = field("start");
+  return r;
+}
+
+function parseClubRides(tokens: string[], today = new Date()): ClubRide[] {
+  const rides: ClubRide[] = [];
+  let curDate: string | null = null;
+  let curWeekday: string | undefined;
+  let i = 0;
+  while (i < tokens.length) {
+    if (isDateHeader(tokens, i)) {
+      const day = parseInt(tokens[i], 10);
+      const mon = MONTHS.indexOf(tokens[i + 1].toLowerCase());
+      let year = today.getUTCFullYear();
+      if (mon < today.getUTCMonth() - 6) year += 1; // Dec -> Jan rollover
+      curDate = `${year}-${String(mon + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+      curWeekday = /day$/i.test(tokens[i + 2] || "") ? tokens[i + 2] : undefined;
+      i += curWeekday ? 3 : 2;
+      continue;
+    }
+    if (curDate && /^\d{2}:\d{2}$/.test(tokens[i])) {
+      const time = tokens[i];
+      const block: string[] = [];
+      i++;
+      while (i < tokens.length && !/^\d{2}:\d{2}$/.test(tokens[i]) && !isDateHeader(tokens, i)) {
+        block.push(tokens[i]);
+        i++;
+      }
+      rides.push(parseRideBlock(curDate, curWeekday, time, block));
+      continue;
+    }
+    i++;
+  }
+  return rides;
+}
+
+// ---- Tool registration (adapt to match how getPoolTimetable is registered) ----
+server.tool(
+  "getClubRides",
+  "Upcoming Cowley Road Condors club rides from the public ride list (~next few days): date, time, type, title, speed on flat (kph), distance, elevation, riders signed up, start, route and details links. Use on Thu/Fri to pick a weekend long ride.",
+  {
+    type: z.enum(["road", "offroad", "all"]).optional().describe('Ride type filter, default "road"'),
+    minKm: z.number().optional().describe("Only rides at least this long"),
+  },
+  async ({ type = "road", minKm }) => {
+    const res = await fetch(CONDORS_URL, {
+      headers: { "User-Agent": "Mozilla/5.0 (compatible; personal-training-assistant)" },
+    });
+    if (!res.ok) {
+      return { content: [{ type: "text", text: JSON.stringify({ error: `fetch failed: HTTP ${res.status}` }) }] };
+    }
+    let rides = parseClubRides(tokeniseRidesHtml(await res.text()));
+    const parsedCount = rides.length;
+    if (type !== "all") {
+      rides = rides.filter((r) =>
+        type === "road" ? /road ride/i.test(r.type ?? "") : /off/i.test(r.type ?? "")
+      );
+    }
+    if (minKm) rides = rides.filter((r) => (r.distanceKm ?? 0) >= minKm);
+    const note = parsedCount === 0 ? "No rides parsed: the page may be empty this week, or its layout changed." : undefined;
+    return {
+      content: [{ type: "text", text: JSON.stringify({ source: CONDORS_URL, note, rides }) }],
+    };
+  }
+);
