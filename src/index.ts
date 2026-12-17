@@ -6,7 +6,7 @@ import OAuthProvider from "@cloudflare/workers-oauth-provider";
 const BASE = "https://intervals.icu/api/v1";
 
 export class MyMCP extends McpAgent {
-  server = new McpServer({ name: "Intervals.icu", version: "1.1.1" });
+  server = new McpServer({ name: "Intervals.icu", version: "1.2.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -171,6 +171,35 @@ export class MyMCP extends McpAgent {
           })),
         };
         return { content: [{ type: "text", text: JSON.stringify(out) }] };
+      },
+    );
+
+    this.server.tool(
+      "getGear",
+      "Read-only: gear from intervals.icu (bikes, shoes, wetsuits...) with distance (km), hours, " +
+        "activity count, components and service reminders. Retired gear is left out unless " +
+        "includeRetired. `raw` returns the first two items unchanged (for checking field names).",
+      {
+        includeRetired: z.boolean().optional().describe("Include retired gear (default false)"),
+        raw: z.boolean().optional().describe("Return the first two raw intervals.icu items (default false)"),
+      },
+      async ({ includeRetired = false, raw = false }) => {
+        try {
+          const data: any = await this.icu(`/athlete/${athlete}/gear`);
+          const list: any[] = Array.isArray(data) ? data : data?.gear ?? [];
+          if (raw) return { content: [{ type: "text", text: JSON.stringify(list.slice(0, 2)) }] };
+          const byId = new Map(list.map((g) => [String(g?.id), g]));
+          let top = list.filter((g) => !g?.component);
+          if (!includeRetired) top = top.filter((g) => !isRetired(g));
+          const out = top.map((g) => {
+            const c = compactGear(g, byId);
+            if (!includeRetired) c.components = c.components.filter((x) => !isRetired(x));
+            return c;
+          });
+          return { content: [{ type: "text", text: JSON.stringify(out) }] };
+        } catch (e) {
+          return { content: [{ type: "text", text: `getGear failed: ${String(e)}` }], isError: true };
+        }
       },
     );
 
@@ -468,6 +497,58 @@ const ACTIVITY_FIELDS = [
   "device_name", "average_temp", "icu_chat_id", "interval_summary",
   "icu_hr_zone_times", "notes",
 ];
+
+// Gear: field names not yet confirmed against a live response (check with getGear raw:true),
+// so every field falls back through likely names and ends at null.
+function num1(v: unknown, div = 1) {
+  const n = typeof v === "number" ? v : v == null || v === "" ? NaN : Number(v);
+  return Number.isFinite(n) ? Math.round((n / div) * 10) / 10 : null;
+}
+
+function isRetired(g: any) {
+  const r = g?.retired ?? g?.retired_date ?? null;
+  return r === true || (typeof r === "string" && r !== "") || (typeof r === "number" && r > 0);
+}
+
+function gearKm(g: any) {
+  return num1(g?.distance ?? g?.distance_m ?? null, 1000);
+}
+
+function gearHours(g: any) {
+  return num1(g?.time ?? g?.moving_time ?? g?.elapsed_time ?? null, 3600);
+}
+
+function compactGearReminder(r: any) {
+  return {
+    name: r?.name ?? r?.description ?? null,
+    progress: r?.percent_used ?? r?.progress ?? r?.percent ?? null,
+    due: r?.due ?? r?.due_date ?? r?.next_due ?? null,
+  };
+}
+
+function compactGear(g: any, byId: Map<string, any>) {
+  let comps: any[] = Array.isArray(g?.components) ? g.components : [];
+  if (!comps.length && Array.isArray(g?.component_ids)) {
+    comps = g.component_ids.map((id: any) => byId.get(String(id))).filter(Boolean);
+  }
+  return {
+    id: g?.id ?? null,
+    name: g?.name ?? null,
+    type: g?.type ?? null,
+    km: gearKm(g),
+    hours: gearHours(g),
+    activities: g?.activities ?? g?.activity_count ?? null,
+    retired: g?.retired ?? null,
+    components: comps.map((c: any) => ({
+      name: c?.name ?? null,
+      type: c?.type ?? null,
+      km: gearKm(c),
+      hours: gearHours(c),
+      retired: c?.retired ?? null,
+    })),
+    reminders: (Array.isArray(g?.reminders) ? g.reminders : []).map(compactGearReminder),
+  };
+}
 
 function compactActivity(a: any) {
   const out: Record<string, unknown> = {};
