@@ -6,7 +6,7 @@ import OAuthProvider from "@cloudflare/workers-oauth-provider";
 const BASE = "https://intervals.icu/api/v1";
 
 export class MyMCP extends McpAgent {
-  server = new McpServer({ name: "Intervals.icu", version: "1.0.0" });
+  server = new McpServer({ name: "Intervals.icu", version: "1.1.0" });
 
   private authHeader() {
     return `Basic ${btoa(`API_KEY:${this.env.INTERVALS_API_KEY}`)}`;
@@ -29,17 +29,26 @@ export class MyMCP extends McpAgent {
 
   // Harry's comments on one activity (intervals.icu keeps them in a per-activity chat).
   // Never throws: a failure comes back as a single { error } entry so the caller carries on.
+  // Raw message fields confirmed 29 Nov 2026: `content` (text), `name` (author), `created`.
   private async activityNotes(activityId: string) {
     try {
       const data: any = await this.icu(`/activity/${encodeURIComponent(activityId)}/messages`);
       const list: any[] = Array.isArray(data) ? data : data?.messages ?? [];
-      return list.map((m) => {
-        const text = m.content ?? m.message ?? m.text;
-        if (text === undefined) return slimScalars(m); // unknown shape: keep the scalar fields
-        return { created: m.created ?? null, from: m.name ?? m.athlete_id ?? null, text };
-      });
+      return list.map((m) => ({
+        created: m.created ?? null,
+        from: m.name ?? m.athlete_id ?? null,
+        text: m.content ?? m.message ?? m.text ?? null,
+      }));
     } catch (e) {
       return [{ error: String(e) }];
+    }
+  }
+
+  // Attach notes to every activity that has a comment thread. One at a time, to stay well
+  // inside intervals.icu's rate limit; a failed fetch only affects that activity.
+  private async attachNotes(acts: any[]) {
+    for (const a of acts) {
+      if (a?.icu_chat_id) a.notes = await this.activityNotes(a.id);
     }
   }
 
@@ -48,43 +57,114 @@ export class MyMCP extends McpAgent {
 
     this.server.tool(
       "getRecentActivities",
-      "Completed activities for the last N days. Activities with comments (icu_chat_id set) get a " +
-        "`notes` array with Harry's intervals.icu comments attached.",
+      "Completed activities. Window: last `days` days, or `oldest`/`newest` dates (YYYY-MM-DD) for any " +
+        "period (no 3-4 week limit). `compact` (default true) keeps only the fields used for coaching " +
+        "(~10x smaller); compact:false returns the full intervals.icu records. `type` filters by sport " +
+        "(substring, e.g. Run, Ride, Swim). Activities with comments get a `notes` array.",
       {
-        days: z.number().optional().describe("Days back, default 14"),
+        days: z.number().optional().describe("Days back, default 14 (ignored if oldest is given)"),
+        oldest: z.string().optional().describe("Start date YYYY-MM-DD"),
+        newest: z.string().optional().describe("End date YYYY-MM-DD (inclusive), default today"),
+        type: z.string().optional().describe("Sport filter, substring match on type, e.g. Run, Ride, Swim"),
+        compact: z.boolean().optional().describe("Core coaching fields only (default true)"),
         notes: z.boolean().optional().describe("Attach activity comments as `notes` (default true)"),
       },
-      async ({ days = 14, notes = true }) => {
-        const oldest = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
-        const data: any = await this.icu(`/athlete/${athlete}/activities?oldest=${oldest}`);
-        if (notes && Array.isArray(data)) {
-          // one at a time, to stay well inside intervals.icu's rate limit
-          for (const a of data) {
-            if (a?.icu_chat_id) a.notes = await this.activityNotes(a.id);
-          }
+      async ({ days = 14, oldest, newest, type, compact = true, notes = true }) => {
+        const from = oldest ?? new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+        const q = `oldest=${from}` + (newest ? `&newest=${newest}T23:59:59` : "");
+        let data: any = await this.icu(`/athlete/${athlete}/activities?${q}`);
+        if (!Array.isArray(data)) return { content: [{ type: "text", text: JSON.stringify(data) }] };
+        if (type) data = data.filter((a: any) => String(a.type ?? "").toLowerCase().includes(type.toLowerCase()));
+        if (notes) await this.attachNotes(data);
+        const out = compact ? data.map(compactActivity) : data;
+        return { content: [{ type: "text", text: JSON.stringify(out) }] };
+      },
+    );
+
+    this.server.tool(
+      "getWellness",
+      "Daily wellness (CTL/ATL fitness-fatigue, resting HR, HRV, sleep, weight, nutrition and custom " +
+        "fields). Window: last `days` days or `oldest`/`newest` dates. `fields` keeps only the named " +
+        "fields (the date `id` is always kept).",
+      {
+        days: z.number().optional().describe("Days back, default 7 (ignored if oldest is given)"),
+        oldest: z.string().optional().describe("Start date YYYY-MM-DD"),
+        newest: z.string().optional().describe("End date YYYY-MM-DD (inclusive)"),
+        fields: z.array(z.string()).optional().describe('e.g. ["ctl","atl","restingHR","hrv","sleepSecs","weight"]'),
+      },
+      async ({ days = 7, oldest, newest, fields }) => {
+        const from = oldest ?? new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
+        const q = `oldest=${from}` + (newest ? `&newest=${newest}` : "");
+        let data: any = await this.icu(`/athlete/${athlete}/wellness?${q}`);
+        if (fields?.length && Array.isArray(data)) {
+          data = data.map((d: any) => Object.fromEntries([["id", d.id], ...fields.map((f) => [f, d[f] ?? null])]));
         }
         return { content: [{ type: "text", text: JSON.stringify(data) }] };
       },
     );
 
     this.server.tool(
-      "getWellness",
-      { days: z.number().optional().describe("Days back, default 7") },
-      async ({ days = 7 }) => {
-        const oldest = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10);
-        const data = await this.icu(`/athlete/${athlete}/wellness?oldest=${oldest}`);
-        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      "listUpcomingEvents",
+      "Planned workouts/events from the intervals.icu calendar, from `daysBack` days ago to `days` days " +
+        "ahead. `compact` (default true) drops the parsed step/zone data; use compact:false to inspect " +
+        "workout_doc.",
+      {
+        days: z.number().optional().describe("Days ahead, default 14"),
+        daysBack: z.number().optional().describe("Days back to include, default 0"),
+        compact: z.boolean().optional().describe("Drop workout_doc and zone data (default true)"),
+      },
+      async ({ days = 14, daysBack = 0, compact = true }) => {
+        const oldest = new Date(Date.now() - daysBack * 86400000).toISOString().slice(0, 10);
+        const newest = new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
+        const data: any = await this.icu(`/athlete/${athlete}/events?oldest=${oldest}&newest=${newest}T23:59:59`);
+        const out = compact && Array.isArray(data) ? data.map(compactEvent) : data;
+        return { content: [{ type: "text", text: JSON.stringify(out) }] };
       },
     );
 
     this.server.tool(
-      "listUpcomingEvents",
-      { days: z.number().optional().describe("Days ahead, default 14") },
-      async ({ days = 14 }) => {
-        const today = new Date().toISOString().slice(0, 10);
-        const newest = new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
-        const data = await this.icu(`/athlete/${athlete}/events?oldest=${today}&newest=${newest}`);
-        return { content: [{ type: "text", text: JSON.stringify(data) }] };
+      "getWeekSummary",
+      "Mon-Sun weekly summaries: hours/km/load per sport done vs planned, KEY sessions planned/done, " +
+        "end-of-week CTL/ATL (projected CTL for future weeks), average resting HR/HRV/sleep/weight. " +
+        "Covers `weeksBack` complete weeks before the current week, the current week, and `weeksAhead` " +
+        "weeks after it. `sessions` adds one compact row per activity (with notes).",
+      {
+        weeksBack: z.number().min(0).max(26).optional().describe("Weeks before the current one, default 1"),
+        weeksAhead: z.number().min(0).max(8).optional().describe("Weeks after the current one, default 0"),
+        sessions: z.boolean().optional().describe("Include per-activity rows (default false)"),
+      },
+      async ({ weeksBack = 1, weeksAhead = 0, sessions = false }) => {
+        try {
+          const data = await this.weekSummary(athlete, weeksBack, weeksAhead, sessions);
+          return { content: [{ type: "text", text: JSON.stringify(data) }] };
+        } catch (e) {
+          return { content: [{ type: "text", text: `getWeekSummary failed: ${String(e)}` }], isError: true };
+        }
+      },
+    );
+
+    this.server.tool(
+      "getAthleteSettings",
+      "Read-only: current athlete settings from intervals.icu: weight, resting HR, and per-sport FTP, " +
+        "LTHR, max HR, threshold pace and zones. Use to check thresholds/zones after tests.",
+      {},
+      async () => {
+        const a: any = await this.icu(`/athlete/${athlete}`);
+        const out = {
+          weight: a.icu_weight ?? a.weight ?? null,
+          restingHR: a.icu_resting_hr ?? null,
+          sportSettings: (a.sportSettings ?? []).map((s: any) => ({
+            ...slimScalars(s),
+            types: s.types ?? null,
+            power_zones: s.power_zones ?? null,
+            power_zone_names: s.power_zone_names ?? null,
+            hr_zones: s.hr_zones ?? null,
+            hr_zone_names: s.hr_zone_names ?? null,
+            pace_zones: s.pace_zones ?? null,
+            pace_zone_names: s.pace_zone_names ?? null,
+          })),
+        };
+        return { content: [{ type: "text", text: JSON.stringify(out) }] };
       },
     );
 
@@ -249,7 +329,207 @@ export class MyMCP extends McpAgent {
         }
       },
     );
+
+    this.server.tool(
+      "getClubRides",
+      "Upcoming Cowley Road Condors club rides from the public ride list (~next few days): date, time, " +
+        "type, title, speed on flat (kph), distance, elevation, riders signed up, start, route and details " +
+        "links. Use on Thu/Fri to pick a weekend long ride. Read-only: cannot join or book.",
+      {
+        type: z.enum(["road", "offroad", "all"]).optional().describe('Ride type filter, default "road"'),
+        minKm: z.number().optional().describe("Only rides at least this long"),
+      },
+      async ({ type = "road", minKm }) => {
+        try {
+          const res = await fetch(CONDORS_URL, {
+            headers: { "User-Agent": "Mozilla/5.0 (compatible; harry-training-planner)" },
+          });
+          if (!res.ok) throw new Error(`ride.cowleyroadcondors.cc returned HTTP ${res.status}`);
+          let rides = parseClubRides(tokeniseRidesHtml(await res.text()));
+          const parsedCount = rides.length;
+          if (type !== "all") {
+            rides = rides.filter((r) =>
+              type === "road" ? /road ride/i.test(r.type ?? "") : /off/i.test(r.type ?? ""),
+            );
+          }
+          if (minKm) rides = rides.filter((r) => (r.distanceKm ?? 0) >= minKm);
+          const note =
+            parsedCount === 0 ? "No rides parsed: the page may be empty this week, or its layout changed." : undefined;
+          return { content: [{ type: "text", text: JSON.stringify({ source: CONDORS_URL, note, rides }) }] };
+        } catch (e) {
+          return { content: [{ type: "text", text: `getClubRides failed: ${String(e)}` }], isError: true };
+        }
+      },
+    );
   }
+
+  // Weekly summaries for getWeekSummary (and the progress dashboard). Weeks run Mon-Sun, UK time.
+  private async weekSummary(athlete: string, weeksBack: number, weeksAhead: number, sessions: boolean) {
+    const today = calTodayStart();
+    const thisMonday = today - ((new Date(today).getUTCDay() + 6) % 7) * CAL_DAY;
+    const start = thisMonday - weeksBack * 7 * CAL_DAY;
+    const end = thisMonday + (weeksAhead + 1) * 7 * CAL_DAY - CAL_DAY; // last day, inclusive
+    const oldest = calFmt(start, true);
+    const newest = calFmt(end, true);
+
+    const [actsRaw, eventsRaw, wellRaw] = await Promise.all([
+      this.icu(`/athlete/${athlete}/activities?oldest=${oldest}&newest=${newest}T23:59:59`),
+      this.icu(`/athlete/${athlete}/events?oldest=${oldest}&newest=${newest}T23:59:59`),
+      this.icu(`/athlete/${athlete}/wellness?oldest=${oldest}&newest=${newest}`),
+    ]);
+    const acts: any[] = Array.isArray(actsRaw) ? actsRaw : [];
+    const events: any[] = (Array.isArray(eventsRaw) ? eventsRaw : []).filter((e) => e.category === "WORKOUT");
+    const well: any[] = Array.isArray(wellRaw) ? wellRaw : [];
+    if (sessions) await this.attachNotes(acts);
+
+    const todayStr = calFmt(today, true);
+    const weeks: any[] = [];
+    for (let w = start; w <= end; w += 7 * CAL_DAY) {
+      const ws = calFmt(w, true);
+      const we = calFmt(w + 6 * CAL_DAY, true);
+      const inWeek = (d: any) => {
+        const s = String(d ?? "").slice(0, 10);
+        return s >= ws && s <= we;
+      };
+      const wa = acts.filter((a) => inWeek(a.start_date_local));
+      const wp = events.filter((e) => inWeek(e.start_date_local));
+      const wwell = well.filter((x) => inWeek(x.id)).sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      const status = we < todayStr ? "past" : ws > todayStr ? "future" : "current";
+
+      const key = wp.filter((e) => /\bKEY\b/.test(e.name ?? ""));
+      const keyDone = key.filter((e) => e.paired_activity_id);
+      const lastWell = [...wwell].reverse().find((x) => typeof x.ctl === "number");
+      const lastPlanned = [...wp].reverse().find((e) => typeof e.icu_ctl === "number");
+      const avg = (k: string, scale = 1) => {
+        const v = wwell.map((x) => x[k]).filter((n) => typeof n === "number");
+        return v.length ? round((v.reduce((s, n) => s + n, 0) / v.length) * scale, 1) : null;
+      };
+
+      weeks.push({
+        week: ws,
+        end: we,
+        status,
+        done: status === "future" ? null : sportTotals(wa),
+        planned: sportTotals(wp),
+        draftsPlanned: wp.filter((e) => /^DRAFT/i.test(e.name ?? "")).length,
+        key: {
+          planned: key.length,
+          done: keyDone.length,
+          // only sessions whose day has passed count as missed
+          missed: key
+            .filter((e) => !e.paired_activity_id && String(e.start_date_local ?? "").slice(0, 10) < todayStr)
+            .map((e) => e.name),
+        },
+        ctl: lastWell ? round(lastWell.ctl, 1) : null,
+        atl: lastWell && typeof lastWell.atl === "number" ? round(lastWell.atl, 1) : null,
+        projectedCtl: status !== "past" && lastPlanned ? round(lastPlanned.icu_ctl, 1) : null,
+        restingHR: avg("restingHR"),
+        hrv: avg("hrv"),
+        sleepHours: avg("sleepSecs", 1 / 3600),
+        weight: avg("weight"),
+        ...(sessions ? { sessions: wa.map(sessionRow) } : {}),
+      });
+    }
+    return { window: `${oldest} to ${newest}`, today: todayStr, weeks };
+  }
+}
+
+// ---------------------------------------------------------------------
+// Compact shapes and weekly totals (getRecentActivities, listUpcomingEvents, getWeekSummary)
+// ---------------------------------------------------------------------
+const ACTIVITY_FIELDS = [
+  "id", "start_date_local", "type", "name", "description", "trainer", "commute", "race",
+  "moving_time", "elapsed_time", "distance", "total_elevation_gain",
+  "icu_training_load", "icu_ctl", "icu_atl", "icu_intensity",
+  "average_heartrate", "max_heartrate", "icu_average_watts", "icu_weighted_avg_watts",
+  "icu_variability_index", "decoupling", "icu_efficiency_factor", "icu_power_hr",
+  "average_speed", "pace", "gap", "average_cadence", "average_stride",
+  "lengths", "pool_length", "kg_lifted", "carbs_used", "carbs_ingested",
+  "icu_rpe", "feel", "session_rpe", "compliance", "paired_event_id",
+  "device_name", "average_temp", "icu_chat_id", "interval_summary",
+  "icu_hr_zone_times", "notes",
+];
+
+function compactActivity(a: any) {
+  const out: Record<string, unknown> = {};
+  for (const f of ACTIVITY_FIELDS) if (a[f] !== null && a[f] !== undefined) out[f] = a[f];
+  // power zone times come as [{id, secs}]; keep them as a small {Z1: secs, ...} map
+  if (Array.isArray(a.icu_zone_times)) {
+    out.power_zone_secs = Object.fromEntries(a.icu_zone_times.map((z: any) => [z.id, z.secs]));
+  }
+  return out;
+}
+
+const EVENT_FIELDS = [
+  "id", "start_date_local", "category", "type", "name", "description",
+  "moving_time", "distance", "icu_training_load", "icu_ctl", "icu_atl", "paired_activity_id",
+];
+
+function compactEvent(e: any) {
+  const out: Record<string, unknown> = {};
+  for (const f of EVENT_FIELDS) if (e[f] !== null && e[f] !== undefined) out[f] = e[f];
+  if (e.workout_doc) {
+    out.parsed = { duration: e.workout_doc.duration ?? null, distance: e.workout_doc.distance ?? null };
+  }
+  return out;
+}
+
+function sportOf(type: string) {
+  const t = String(type ?? "");
+  if (/ride/i.test(t)) return "bike";
+  if (/run/i.test(t)) return "run";
+  if (/swim/i.test(t)) return "swim";
+  if (/weight|strength/i.test(t)) return "strength";
+  return "other";
+}
+
+function round(n: number, dp = 0) {
+  const k = 10 ** dp;
+  return Math.round(n * k) / k;
+}
+
+// hours, km and load per sport plus a total; works for activities and planned events
+function sportTotals(items: any[]) {
+  const by: Record<string, { n: number; hours: number; km: number; load: number }> = {};
+  const total = { n: 0, hours: 0, km: 0, load: 0 };
+  for (const x of items) {
+    const s = sportOf(x.type);
+    by[s] ??= { n: 0, hours: 0, km: 0, load: 0 };
+    const h = (x.moving_time ?? 0) / 3600;
+    const km = (x.distance ?? 0) / 1000;
+    const load = x.icu_training_load ?? 0;
+    for (const t of [by[s], total]) {
+      t.n += 1;
+      t.hours += h;
+      t.km += km;
+      t.load += load;
+    }
+  }
+  const tidy = (t: { n: number; hours: number; km: number; load: number }) => ({
+    n: t.n, hours: round(t.hours, 2), km: round(t.km, 1), load: Math.round(t.load),
+  });
+  return { total: tidy(total), ...Object.fromEntries(Object.entries(by).map(([k, v]) => [k, tidy(v)])) };
+}
+
+function sessionRow(a: any) {
+  return {
+    id: a.id,
+    date: String(a.start_date_local ?? "").slice(0, 16),
+    type: a.type,
+    name: a.name,
+    min: a.moving_time ? Math.round(a.moving_time / 60) : null,
+    km: a.distance ? round(a.distance / 1000, 1) : null,
+    load: a.icu_training_load ?? null,
+    avgHr: a.average_heartrate ?? null,
+    avgW: a.icu_average_watts ?? null,
+    np: a.icu_weighted_avg_watts ?? null,
+    vi: a.icu_variability_index ? round(a.icu_variability_index, 2) : null,
+    decoupling: typeof a.decoupling === "number" ? round(a.decoupling, 1) : null,
+    rpe: a.icu_rpe ?? null,
+    feel: a.feel ?? null,
+    planned: a.paired_event_id ? true : false,
+    ...(a.notes ? { notes: a.notes } : {}),
+  };
 }
 
 // Keep only non-null scalar fields (numbers, strings, booleans) so results stay small.
@@ -631,17 +911,12 @@ async function weatherForecast(days: number) {
   };
 }
 
-// getClubRides — Cowley Road Condors upcoming rides (public list).
-// Paste into src/index.ts next to getPoolTimetable, and register the tool the same way the
-// other tools are registered (the `server.tool(...)` call at the bottom assumes the MCP SDK
-// style with zod; adapt it to match getPoolTimetable if your file differs).
-//
-// How it works: the ride app is Next.js (App Router), with no JSON API or feed. The
-// /rides/upcoming page is server-rendered and public, so we fetch the HTML, take <main>,
-// turn it into a flat list of text tokens (links kept as "@@HREF <url>" tokens), and
-// walk it: date header (18 / Dec / Friday) -> each ride starts at an HH:MM token.
-// Parser tested 17 Dec 2026 against the live page (5 rides parsed correctly).
-// /rides/future needs a sign-in, so only "upcoming" (~the next few days) is available.
+// ---------------------------------------------------------------------
+// Club rides helpers (used by getClubRides) — Cowley Road Condors public ride list.
+// Next.js page with no API/feed: fetch the server-rendered HTML, flatten <main> to text
+// tokens (links kept as "@@HREF <url>"), then walk date headers and HH:MM ride starts.
+// Parser tested 17 Dec 2026 against the live page. /rides/future needs a sign-in.
+// ---------------------------------------------------------------------
 
 const CONDORS_URL = "https://ride.cowleyroadcondors.cc/rides/upcoming";
 const CONDORS_BASE = "https://ride.cowleyroadcondors.cc";
@@ -760,33 +1035,3 @@ function parseClubRides(tokens: string[], today = new Date()): ClubRide[] {
   }
   return rides;
 }
-
-// ---- Tool registration (adapt to match how getPoolTimetable is registered) ----
-server.tool(
-  "getClubRides",
-  "Upcoming Cowley Road Condors club rides from the public ride list (~next few days): date, time, type, title, speed on flat (kph), distance, elevation, riders signed up, start, route and details links. Use on Thu/Fri to pick a weekend long ride.",
-  {
-    type: z.enum(["road", "offroad", "all"]).optional().describe('Ride type filter, default "road"'),
-    minKm: z.number().optional().describe("Only rides at least this long"),
-  },
-  async ({ type = "road", minKm }) => {
-    const res = await fetch(CONDORS_URL, {
-      headers: { "User-Agent": "Mozilla/5.0 (compatible; personal-training-assistant)" },
-    });
-    if (!res.ok) {
-      return { content: [{ type: "text", text: JSON.stringify({ error: `fetch failed: HTTP ${res.status}` }) }] };
-    }
-    let rides = parseClubRides(tokeniseRidesHtml(await res.text()));
-    const parsedCount = rides.length;
-    if (type !== "all") {
-      rides = rides.filter((r) =>
-        type === "road" ? /road ride/i.test(r.type ?? "") : /off/i.test(r.type ?? "")
-      );
-    }
-    if (minKm) rides = rides.filter((r) => (r.distanceKm ?? 0) >= minKm);
-    const note = parsedCount === 0 ? "No rides parsed: the page may be empty this week, or its layout changed." : undefined;
-    return {
-      content: [{ type: "text", text: JSON.stringify({ source: CONDORS_URL, note, rides }) }],
-    };
-  }
-);
